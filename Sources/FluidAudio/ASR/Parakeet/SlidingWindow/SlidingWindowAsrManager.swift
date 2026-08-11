@@ -440,6 +440,12 @@ public actor SlidingWindowAsrManager {
                 return
             }
 
+            // Snapshot the decoder state before decoding so a degenerate window
+            // can be quarantined. transcribeChunk mutates `state`'s LSTM arrays in
+            // place (they are reused as CoreML output backings), so the snapshot
+            // must be a deep copy taken up front rather than a struct copy.
+            let preDecodeState = try? TdtDecoderState(from: state)
+
             guard
                 let result = try await asrManager?.transcribeChunk(
                     windowSamples,
@@ -449,10 +455,21 @@ public actor SlidingWindowAsrManager {
                 )
             else { return }
 
-            // Update stored decoder state
-            self.decoderState = state
+            let (tokens, timestamps, confidences, _, rawTokenCount) = result
 
-            let (tokens, timestamps, confidences, _) = result
+            // Quarantine a degenerate window: when the decoder emits no tokens for
+            // this window's audio (an all-blank / collapsed decode — a cough, a
+            // keyboard clack, a clipped transient), committing its decoder state
+            // would carry the degenerate context into the following windows and can
+            // blank the clean speech there too. Roll the decoder state back to the
+            // pre-decode snapshot so the next window resumes from the last healthy
+            // context. Windows that produced tokens (the common case) commit the
+            // decode's state unchanged, so healthy audio is byte-identical.
+            self.decoderState = Self.decoderStateToCarryForward(
+                rawTokenCount: rawTokenCount,
+                preDecodeState: preDecodeState,
+                postDecodeState: state
+            )
 
             let adjustedTimestamps = Self.applyGlobalFrameOffset(
                 to: timestamps,
@@ -703,6 +720,38 @@ public actor SlidingWindowAsrManager {
         // Recreate decoder state
         self.decoderState = TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount)
         logger.info("Successfully reset decoder state during error recovery")
+    }
+
+    // MARK: - Degenerate-window quarantine
+
+    /// Whether a decoded window is degenerate and must be quarantined so its
+    /// decoder state cannot poison the following windows.
+    ///
+    /// A window is degenerate only when the decoder emitted no tokens at all for
+    /// this window's audio (an all-blank / collapsed decode — e.g. a cough,
+    /// keyboard clack, or clipped transient). `rawTokenCount` is measured before
+    /// overlap deduplication, so a window whose tokens were merely removed as
+    /// duplicates of the previous window's tail is NOT degenerate: it decoded real
+    /// speech and advanced the decoder legitimately.
+    internal static func isDegenerateWindow(rawTokenCount: Int) -> Bool {
+        rawTokenCount == 0
+    }
+
+    /// Decide which decoder state to carry into the next window. A degenerate
+    /// window rolls back to the pre-decode snapshot so its state cannot propagate
+    /// forward; every other window commits the state produced by the decode.
+    ///
+    /// No-op for healthy audio: when `rawTokenCount > 0` (or no snapshot is
+    /// available) it returns `postDecodeState` unchanged.
+    internal static func decoderStateToCarryForward(
+        rawTokenCount: Int,
+        preDecodeState: TdtDecoderState?,
+        postDecodeState: TdtDecoderState
+    ) -> TdtDecoderState {
+        if isDegenerateWindow(rawTokenCount: rawTokenCount), let preDecodeState {
+            return preDecodeState
+        }
+        return postDecodeState
     }
 }
 

@@ -54,13 +54,20 @@ extension AsrManager {
 
     /// Chunk transcription that preserves decoder state between calls.
     /// Used by SlidingWindowAsrManager for overlapping-window processing with token deduplication.
+    ///
+    /// `rawTokenCount` is the number of tokens the decoder emitted for this chunk
+    /// *before* overlap deduplication. The caller uses it to tell a genuinely
+    /// degenerate (all-blank / collapsed) decode apart from a window whose tokens
+    /// were merely removed as duplicates of the previous window's tail.
     func transcribeChunk(
         _ chunkSamples: [Float],
         decoderState: inout TdtDecoderState,
         previousTokens: [Int] = [],
         isLastChunk: Bool = false,
         language: Language? = nil
-    ) async throws -> (tokens: [Int], timestamps: [Int], confidences: [Float], encoderSequenceLength: Int) {
+    ) async throws -> (
+        tokens: [Int], timestamps: [Int], confidences: [Float], encoderSequenceLength: Int, rawTokenCount: Int
+    ) {
         let (alignedSamples, frameAlignedLength) = frameAlignedAudio(
             chunkSamples, allowAlignment: previousTokens.isEmpty)
         let padded = padAudioIfNeeded(alignedSamples, targetLength: ASRConstants.maxModelSamples)
@@ -74,6 +81,10 @@ extension AsrManager {
             language: language
         )
 
+        // Raw (pre-deduplication) token count: an empty raw decode is degenerate,
+        // whereas an empty *deduplicated* result can simply be an all-overlap window.
+        let rawTokenCount = hypothesis.ySequence.count
+
         // Apply token deduplication if previous tokens are provided
         if !previousTokens.isEmpty && hypothesis.hasTokens {
             let (deduped, removedCount) = removeDuplicateTokenSequence(
@@ -84,10 +95,10 @@ extension AsrManager {
                 removedCount > 0
                 ? Array(hypothesis.tokenConfidences.dropFirst(removedCount)) : hypothesis.tokenConfidences
 
-            return (deduped, adjustedTimestamps, adjustedConfidences, encLen)
+            return (deduped, adjustedTimestamps, adjustedConfidences, encLen, rawTokenCount)
         }
 
-        return (hypothesis.ySequence, hypothesis.timestamps, hypothesis.tokenConfidences, encLen)
+        return (hypothesis.ySequence, hypothesis.timestamps, hypothesis.tokenConfidences, encLen, rawTokenCount)
     }
 
     internal func processTranscriptionResult(
